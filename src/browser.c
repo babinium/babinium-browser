@@ -381,7 +381,7 @@ static void open_help(GtkButton *button,gpointer unused){
     GtkWidget *resolution_label=gtk_label_new("Resolución de MPV:");
     GtkWidget *resolution_combo=gtk_combo_box_text_new();
     for(guint i=0;i<G_N_ELEMENTS(mpv_resolutions);i++){
-        char *label=mpv_resolutions[i]==360?g_strdup("360p (máx. vel.)"):g_strdup_printf("%up",mpv_resolutions[i]);gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(resolution_combo),label);g_free(label);
+        char *label=g_strdup_printf("%up",mpv_resolutions[i]);gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(resolution_combo),label);g_free(label);
     }
     gtk_combo_box_set_active(GTK_COMBO_BOX(resolution_combo),mpv_resolution_index(mpv_resolution));
     g_signal_connect(resolution_combo,"changed",G_CALLBACK(set_mpv_resolution),NULL);
@@ -393,7 +393,7 @@ static void open_help(GtkButton *button,gpointer unused){
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(subtitles_toggle),mpv_subtitles);
     g_signal_connect(subtitles_toggle,"toggled",G_CALLBACK(set_mpv_subtitles),NULL);
     g_object_set_data(G_OBJECT(t->help),"bb-mpv-subtitles",subtitles_toggle);gtk_box_pack_start(GTK_BOX(body),subtitles_toggle,FALSE,FALSE,0);
-    GtkWidget *resolution_note=gtk_label_new("Los cambios se aplican al abrir o volver a abrir un video. Si esa calidad no existe, se usa una inferior disponible.\n«360p (máx. vel.)» prioriza la descarga rápida para ver a mayor velocidad sin cortes, conservando el audio en español cuando está disponible.\nSi activás los subtítulos, se prefiere el español; si no existe, se usa otro idioma disponible.");
+    GtkWidget *resolution_note=gtk_label_new("Los cambios se aplican al abrir o volver a abrir un video. Si esa calidad no existe, se usa una inferior disponible.\nSi activás los subtítulos, se prefiere el español; si no existe, se usa otro idioma disponible.");
     gtk_label_set_line_wrap(GTK_LABEL(resolution_note),TRUE);gtk_label_set_xalign(GTK_LABEL(resolution_note),0);gtk_box_pack_start(GTK_BOX(body),resolution_note,FALSE,FALSE,0);
     GtkWidget *animation_toggle=gtk_check_button_new_with_label("Pausar animaciones lejanas para reducir el uso de CPU");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(animation_toggle),suspend_animations);
