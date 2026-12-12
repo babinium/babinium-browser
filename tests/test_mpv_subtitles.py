@@ -116,6 +116,26 @@ tercera línea
         self.assertTrue(subtitles.fix_original_spanish_combined_formats(info, prefer_combined_360=True))
         self.assertEqual(info['format_id'], '18')
 
+    def test_collect_and_apply_proxy_urls_for_googlevideo_vod(self):
+        info = {
+            'is_live': False,
+            'requested_formats': [
+                {'url': 'https://rr2---sn.googlevideo.com/videoplayback?itag=134', 'protocol': 'https', 'filesize': 1234},
+                {'url': 'https://rr2---sn.googlevideo.com/videoplayback?itag=251', 'protocol': 'https', 'filesize': 567},
+            ],
+        }
+        targets = subtitles.collect_proxy_targets(info)
+        self.assertEqual(set(targets), {'s0', 's1'})
+        subtitles.apply_proxy_urls(info, 'http://127.0.0.1:43210/tok')
+        self.assertEqual(info['requested_formats'][0]['url'], 'http://127.0.0.1:43210/tok/s0')
+        self.assertEqual(info['requested_formats'][1]['url'], 'http://127.0.0.1:43210/tok/s1')
+
+    def test_skips_proxy_for_live_and_manifest_streams(self):
+        live = {'is_live': True, 'url': 'https://rr2---sn.googlevideo.com/videoplayback?itag=94'}
+        manifest = {'is_live': False, 'url': 'https://manifest.googlevideo.com/api/manifest/hls_playlist/123.m3u8', 'protocol': 'm3u8_native'}
+        self.assertEqual(subtitles.collect_proxy_targets(live), {})
+        self.assertEqual(subtitles.collect_proxy_targets(manifest), {})
+
 
 if __name__ == '__main__':
     unittest.main()

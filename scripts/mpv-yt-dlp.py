@@ -7,8 +7,14 @@ import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html import unescape
+import secrets
+import threading
+import time
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 
@@ -202,7 +208,288 @@ def fix_original_spanish_combined_formats(info, prefer_combined_360=False):
     return changed
 
 
+PROXY_CHUNK_BYTES = 2 * 1024 * 1024
+PROXY_PREFETCH_CHUNKS = 2
+PROXY_IDLE_SECONDS = 45
+SAFE_PROXY_HEADERS = ("User-Agent", "Accept", "Accept-Language", "Referer")
+
+
+def _proxyable_stream(entry, is_live):
+    if is_live or not isinstance(entry, dict):
+        return False
+    url = entry.get("url")
+    if not isinstance(url, str) or not url.startswith("https://"):
+        return False
+    proto = str(entry.get("protocol") or "https").lower()
+    if proto not in ("https", "http"):
+        return False
+    host = (urlparse(url).hostname or "").lower()
+    return host.endswith(".googlevideo.com") and not host.startswith("manifest.")
+
+
+def collect_proxy_targets(info):
+    """Find YouTube googlevideo media URLs in info and replace them with proxy keys."""
+    if info.get("is_live") or info.get("live_status") == "is_live":
+        return {}
+    targets = {}
+    candidates = []
+    req = info.get("requested_formats")
+    if isinstance(req, list) and req:
+        candidates.extend(req)
+    else:
+        candidates.append(info)
+    for item in candidates:
+        if not _proxyable_stream(item, False):
+            continue
+        key = f"s{len(targets)}"
+        headers = item.get("http_headers") if isinstance(item.get("http_headers"), dict) else {}
+        safe = {k: headers[k] for k in SAFE_PROXY_HEADERS if isinstance(headers.get(k), str)}
+        size = item.get("filesize")
+        targets[key] = {
+            "url": item["url"],
+            "headers": safe,
+            "size": size if isinstance(size, int) and size > 0 else None,
+        }
+        item["_proxy_key"] = key
+    return targets
+
+
+def apply_proxy_urls(info, base_url):
+    req = info.get("requested_formats")
+    items = req if isinstance(req, list) and req else [info]
+    for item in items:
+        if isinstance(item, dict) and "_proxy_key" in item:
+            key = item.pop("_proxy_key")
+            item["url"] = f"{base_url}/{key}"
+
+
+def _fetch_chunk(target, start, end):
+    headers = dict(target["headers"])
+    headers["Range"] = f"bytes={start}-{end}"
+    last_err = None
+    for _ in range(2):
+        try:
+            with urlopen(Request(target["url"], headers=headers), timeout=15) as resp:
+                data = resp.read()
+                total = target["size"]
+                cr = resp.headers.get("Content-Range", "")
+                if "/" in cr:
+                    tail = cr.rsplit("/", 1)[-1].strip()
+                    if tail.isdigit():
+                        total = int(tail)
+                elif total is None and resp.status == 200:
+                    total = start + len(data)
+                return data, total
+        except (OSError, HTTPException) as exc:
+            last_err = exc
+    raise last_err
+
+
+def _serve_proxy_main():
+    payload = json.loads(sys.stdin.read())
+    token = payload["token"]
+    targets = payload["targets"]
+    parent_pid = int(payload.get("parent_pid") or 0)
+    state_lock = threading.Lock()
+    state = {"active": 0, "last_used": time.monotonic()}
+    pool = ThreadPoolExecutor(max_workers=6)
+
+    def pid_alive(pid):
+        if pid <= 1:
+            return True
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def _touch(self, delta):
+            with state_lock:
+                state["active"] += delta
+                state["last_used"] = time.monotonic()
+
+        def _parse_request(self):
+            parts = self.path.split("?")[0].strip("/").split("/")
+            if len(parts) != 2 or not secrets.compare_digest(parts[0], token):
+                return None
+            return targets.get(parts[1])
+
+        def do_HEAD(self):
+            target = self._parse_request()
+            if not target:
+                self.send_error(404)
+                return
+            self._touch(1)
+            try:
+                if target["size"] is None:
+                    _, total = _fetch_chunk(target, 0, 1023)
+                    if total:
+                        target["size"] = total
+                self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                if target["size"] is not None:
+                    self.send_header("Content-Length", str(target["size"]))
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            except (OSError, HTTPException):
+                self.send_error(502)
+            finally:
+                self._touch(-1)
+
+        def do_GET(self):
+            target = self._parse_request()
+            if not target:
+                self.send_error(404)
+                return
+            self._touch(1)
+            try:
+                rng = self.headers.get("Range")
+                start = 0
+                req_end = None
+                if rng and rng.startswith("bytes="):
+                    spec = rng[6:].split(",", 1)[0].strip()
+                    a, _, b = spec.partition("-")
+                    if a.isdigit():
+                        start = int(a)
+                    if b.isdigit():
+                        req_end = int(b)
+                first_end = start + PROXY_CHUNK_BYTES - 1
+                if target["size"] is not None:
+                    first_end = min(first_end, target["size"] - 1)
+                if req_end is not None:
+                    first_end = min(first_end, req_end)
+                if target["size"] is not None and start >= target["size"]:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{target['size']}")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+
+                first_data, total = _fetch_chunk(target, start, first_end)
+                if total and target["size"] is None:
+                    target["size"] = total
+                end_limit = (total - 1) if total else None
+                if req_end is not None and (end_limit is None or req_end < end_limit):
+                    end_limit = req_end
+
+                if rng and total:
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end_limit}/{total}")
+                    self.send_header("Content-Length", str(end_limit - start + 1))
+                elif total:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(total - start))
+                else:
+                    self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                self.wfile.write(first_data)
+                pos = start + len(first_data)
+                futures = []
+
+                def schedule(offset):
+                    if end_limit is not None and offset > end_limit:
+                        return None
+                    c_end = offset + PROXY_CHUNK_BYTES - 1
+                    if end_limit is not None:
+                        c_end = min(c_end, end_limit)
+                    return offset, pool.submit(_fetch_chunk, target, offset, c_end)
+
+                next_off = pos
+                while len(futures) < PROXY_PREFETCH_CHUNKS and (end_limit is None or next_off <= end_limit):
+                    job = schedule(next_off)
+                    if not job:
+                        break
+                    futures.append(job)
+                    next_off += PROXY_CHUNK_BYTES
+
+                while futures:
+                    _, fut = futures.pop(0)
+                    chunk, _ = fut.result()
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    with state_lock:
+                        state["last_used"] = time.monotonic()
+                    if end_limit is None or next_off <= end_limit:
+                        job = schedule(next_off)
+                        if job:
+                            futures.append(job)
+                            next_off += PROXY_CHUNK_BYTES
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except (OSError, HTTPException):
+                pass
+            finally:
+                self._touch(-1)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    port = server.server_address[1]
+    sys.stdout.write(f"{port}\n")
+    sys.stdout.flush()
+    try:
+        os.close(1)
+    except OSError:
+        pass
+
+    def watchdog():
+        while True:
+            time.sleep(5)
+            with state_lock:
+                idle = time.monotonic() - state["last_used"]
+                active = state["active"]
+            if not pid_alive(parent_pid) or (active == 0 and idle > PROXY_IDLE_SECONDS):
+                server.shutdown()
+                return
+
+    threading.Thread(target=watchdog, daemon=True).start()
+    try:
+        server.serve_forever()
+    finally:
+        pool.shutdown(wait=False)
+        server.server_close()
+    return 0
+
+
+def start_range_proxy(targets):
+    token = secrets.token_hex(16)
+    payload = json.dumps({
+        "token": token,
+        "targets": targets,
+        "parent_pid": os.getppid(),
+    })
+    proc = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "--serve-proxy"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        text=True,
+    )
+    proc.stdin.write(payload)
+    proc.stdin.close()
+    port_line = proc.stdout.readline().strip()
+    proc.stdout.close()
+    if not port_line.isdigit():
+        proc.kill()
+        return None
+    return f"http://127.0.0.1:{port_line}/{token}"
+
+
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--serve-proxy":
+        return _serve_proxy_main()
     args = ["yt-dlp", *sys.argv[1:]]
     if "-J" not in args:
         os.execvp(args[0], args)
@@ -223,6 +510,12 @@ def main():
             info.pop("subtitles", None)
             info.pop("automatic_captions", None)
             changed = True
+        targets = collect_proxy_targets(info)
+        if targets:
+            base_url = start_range_proxy(targets)
+            if base_url:
+                apply_proxy_urls(info, base_url)
+                changed = True
         if changed:
             sys.stdout.write(json.dumps(info, ensure_ascii=True) + "\n")
         else:
