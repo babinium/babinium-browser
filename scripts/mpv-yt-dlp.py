@@ -212,6 +212,7 @@ def fix_original_spanish_combined_formats(info, prefer_combined_360=False):
 PROXY_CHUNK_BYTES = 1 * 1024 * 1024
 PROXY_MIN_SPLIT_BYTES = 256 * 1024
 PROXY_PREFETCH_CHUNKS = 3
+PROXY_MAX_REFRESHES = 4
 PROXY_IDLE_SECONDS = 45
 SAFE_PROXY_HEADERS = ("User-Agent", "Accept", "Accept-Language", "Referer")
 
@@ -310,52 +311,97 @@ def _fetch_exact(target, start, end):
         return data, total
 
 
-def _fetch_chunk(target, start, end, _depth=0):
+def _fetch_chunk(target, start, end, refresh_fn=None, _depth=0):
     last_err = None
-    for attempt in range(2):
+    refreshed = 0
+    for attempt in range(2 + PROXY_MAX_REFRESHES):
+        seen_url = target["url"]
         try:
             return _fetch_exact(target, start, end)
         except HTTPError as exc:
             last_err = exc
-            _diag(f"HTTP_ERR {start}-{end} d={_depth}: {exc.code} {exc.reason}")
-            # YouTube intermittently rejects larger initial ranges with 403
-            # while accepting smaller ranges on the exact same URL.
+            _diag(f"HTTP_ERR {start}-{end} d={_depth} a={attempt}: {exc.code} {exc.reason}")
+            if exc.code == 403 and refresh_fn is not None and refreshed < PROXY_MAX_REFRESHES:
+                if refresh_fn(seen_url):
+                    refreshed += 1
+                    continue
+            # Fallback: YouTube sometimes accepts smaller ranges even if a
+            # larger range is rejected on the same URL.
             if exc.code == 403 and (end - start + 1) > PROXY_MIN_SPLIT_BYTES and _depth < 3:
                 mid = (start + end) // 2
                 time.sleep(0.05)
-                left, total_l = _fetch_chunk(target, start, mid, _depth + 1)
-                right, total_r = _fetch_chunk(target, mid + 1, end, _depth + 1)
+                left, total_l = _fetch_chunk(target, start, mid, refresh_fn=None, _depth=_depth + 1)
+                right, total_r = _fetch_chunk(target, mid + 1, end, refresh_fn=None, _depth=_depth + 1)
                 return left + right, total_r or total_l
-            if exc.code not in (403, 429, 500, 502, 503, 504):
+            if exc.code not in (403, 429, 500, 502, 503, 504) or attempt >= 1 + refreshed:
                 raise
             time.sleep(0.15 * (attempt + 1))
         except (OSError, HTTPException) as exc:
             last_err = exc
-            _diag(f"NET_ERR {start}-{end} d={_depth}: {type(exc).__name__}: {exc}")
+            _diag(f"NET_ERR {start}-{end} d={_depth} a={attempt}: {type(exc).__name__}: {exc}")
+            if attempt >= 1 + refreshed:
+                raise
             time.sleep(0.15 * (attempt + 1))
     raise last_err
-
-
-def _targets_reachable(targets):
-    for key, target in targets.items():
-        try:
-            _, total = _fetch_exact(target, 0, 1023)
-            if total and target["size"] is None:
-                target["size"] = total
-        except (OSError, HTTPException) as exc:
-            _diag(f"PROBE_FAIL {key}: {type(exc).__name__}: {exc}")
-            return False
-    return True
 
 
 def _serve_proxy_main():
     payload = json.loads(sys.stdin.read())
     token = payload["token"]
     targets = payload["targets"]
+    ytdl_args = payload.get("ytdl_args")
+    prefer_360 = bool(payload.get("prefer_360"))
     parent_pid = int(payload.get("parent_pid") or 0)
     state_lock = threading.Lock()
     state = {"active": 0, "last_used": time.monotonic()}
+    refresh_lock = threading.Lock()
+    refresh_state = {"count": 0}
     pool = ThreadPoolExecutor(max_workers=6)
+
+    def make_refresh_fn(key):
+        if not isinstance(ytdl_args, list) or not ytdl_args:
+            return None
+
+        def refresh(failed_url):
+            with refresh_lock:
+                cur = targets.get(key)
+                if cur and cur["url"] != failed_url:
+                    return True
+                if refresh_state["count"] >= PROXY_MAX_REFRESHES:
+                    _diag(f"REFRESH_SKIP key={key}: limit={PROXY_MAX_REFRESHES}")
+                    return False
+                refresh_state["count"] += 1
+                num = refresh_state["count"]
+                try:
+                    res = subprocess.run(
+                        ytdl_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        check=False, timeout=25,
+                    )
+                    if res.returncode != 0:
+                        err = res.stderr.decode("utf-8", errors="replace").strip().replace("\n", " | ")[:200]
+                        _diag(f"REFRESH_FAIL n={num} key={key} rc={res.returncode}: {err}")
+                        return False
+                    info = json.loads(res.stdout)
+                    if not isinstance(info, dict):
+                        _diag(f"REFRESH_FAIL n={num} key={key}: invalid json")
+                        return False
+                    fix_original_spanish_combined_formats(info, prefer_combined_360=prefer_360)
+                    fresh = collect_proxy_targets(info)
+                    updated = False
+                    for tkey, new_t in fresh.items():
+                        if tkey in targets:
+                            targets[tkey]["url"] = new_t["url"]
+                            targets[tkey]["headers"] = new_t["headers"]
+                            if new_t["size"] is not None:
+                                targets[tkey]["size"] = new_t["size"]
+                            updated = True
+                    _diag(f"REFRESH_OK n={num} key={key} fmt={info.get('format_id')} updated={updated}")
+                    return updated
+                except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+                    _diag(f"REFRESH_ERR n={num} key={key}: {type(exc).__name__}: {exc}")
+                    return False
+
+        return refresh
 
     def pid_alive(pid):
         if pid <= 1:
@@ -380,18 +426,20 @@ def _serve_proxy_main():
         def _parse_request(self):
             parts = self.path.split("?")[0].strip("/").split("/")
             if len(parts) != 2 or not secrets.compare_digest(parts[0], token):
-                return None
-            return targets.get(parts[1])
+                return None, None
+            key = parts[1]
+            return key, targets.get(key)
 
         def do_HEAD(self):
-            target = self._parse_request()
+            key, target = self._parse_request()
             if not target:
                 self.send_error(404)
                 return
             self._touch(1)
+            refresh_fn = make_refresh_fn(key)
             try:
                 if target["size"] is None:
-                    _, total = _fetch_chunk(target, 0, 1023)
+                    _, total = _fetch_chunk(target, 0, 1023, refresh_fn=refresh_fn)
                     if total:
                         target["size"] = total
                 self.send_response(200)
@@ -407,11 +455,12 @@ def _serve_proxy_main():
                 self._touch(-1)
 
         def do_GET(self):
-            target = self._parse_request()
+            key, target = self._parse_request()
             if not target:
                 self.send_error(404)
                 return
             self._touch(1)
+            refresh_fn = make_refresh_fn(key)
             try:
                 rng = self.headers.get("Range")
                 start = 0
@@ -435,7 +484,7 @@ def _serve_proxy_main():
                     self.end_headers()
                     return
 
-                first_data, total = _fetch_chunk(target, start, first_end)
+                first_data, total = _fetch_chunk(target, start, first_end, refresh_fn=refresh_fn)
                 if total and target["size"] is None:
                     target["size"] = total
                 end_limit = (total - 1) if total else None
@@ -466,7 +515,7 @@ def _serve_proxy_main():
                     c_end = offset + PROXY_CHUNK_BYTES - 1
                     if end_limit is not None:
                         c_end = min(c_end, end_limit)
-                    return offset, pool.submit(_fetch_chunk, target, offset, c_end)
+                    return offset, pool.submit(_fetch_chunk, target, offset, c_end, refresh_fn)
 
                 next_off = pos
                 while len(futures) < PROXY_PREFETCH_CHUNKS and (end_limit is None or next_off <= end_limit):
@@ -525,11 +574,13 @@ def _serve_proxy_main():
     return 0
 
 
-def start_range_proxy(targets):
+def start_range_proxy(targets, ytdl_args=None, prefer_360=False):
     token = secrets.token_hex(16)
     payload = json.dumps({
         "token": token,
         "targets": targets,
+        "ytdl_args": ytdl_args,
+        "prefer_360": prefer_360,
         "parent_pid": os.getppid(),
     })
     proc = subprocess.Popen(
@@ -584,9 +635,6 @@ def main():
             changed = fix_original_spanish_combined_formats(info, prefer_combined_360=prefer_360)
             targets = collect_proxy_targets(info)
             _diag(f"YTDLP_OK attempt={attempt} fmt={info.get('format_id')} targets={list(targets.keys())}")
-            if targets and not _targets_reachable(targets) and attempt == 0:
-                time.sleep(0.3)
-                continue
             break
         except (UnicodeDecodeError, ValueError, TypeError):
             # Preserve yt-dlp's output if its response changes unexpectedly.
@@ -600,7 +648,7 @@ def main():
             info.pop("automatic_captions", None)
             changed = True
         if targets:
-            base_url = start_range_proxy(targets)
+            base_url = start_range_proxy(targets, ytdl_args=args, prefer_360=prefer_360)
             if base_url:
                 apply_proxy_urls(info, base_url)
                 changed = True

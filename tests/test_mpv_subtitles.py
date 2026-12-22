@@ -154,6 +154,25 @@ tercera línea
         self.assertEqual(calls[1], (0, 512 * 1024 - 1))
         self.assertEqual(calls[2], (512 * 1024, 1024 * 1024 - 1))
 
+    def test_fetch_chunk_refreshes_url_on_403(self):
+        from urllib.error import HTTPError
+        target = {'url': 'https://rr1.googlevideo.com/stale', 'headers': {}, 'size': None}
+        seen = []
+        def fake_fetch(t, start, end):
+            seen.append(t['url'])
+            if 'stale' in t['url']:
+                raise HTTPError(t['url'], 403, 'Forbidden', {}, None)
+            return b'ok', 2
+        def fake_refresh(failed_url):
+            self.assertEqual(failed_url, 'https://rr1.googlevideo.com/stale')
+            target['url'] = 'https://rr1.googlevideo.com/fresh'
+            return True
+        with patch.object(subtitles, '_fetch_exact', side_effect=fake_fetch):
+            data, total = subtitles._fetch_chunk(target, 0, 1, refresh_fn=fake_refresh)
+        self.assertEqual(data, b'ok')
+        self.assertEqual(total, 2)
+        self.assertEqual(seen, ['https://rr1.googlevideo.com/stale', 'https://rr1.googlevideo.com/fresh'])
+
 
 if __name__ == '__main__':
     unittest.main()
