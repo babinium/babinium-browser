@@ -136,6 +136,24 @@ tercera línea
         self.assertEqual(subtitles.collect_proxy_targets(live), {})
         self.assertEqual(subtitles.collect_proxy_targets(manifest), {})
 
+    def test_fetch_chunk_splits_on_403_and_succeeds(self):
+        from urllib.error import HTTPError
+        target = {'url': 'https://rr1.googlevideo.com/videoplayback', 'headers': {}, 'size': None}
+        calls = []
+        def fake_fetch(t, start, end):
+            calls.append((start, end))
+            if (end - start + 1) > 512 * 1024:
+                raise HTTPError(t['url'], 403, 'Forbidden', {}, None)
+            return b'x' * (end - start + 1), 1024 * 1024
+        with patch.object(subtitles, '_fetch_exact', side_effect=fake_fetch), \
+             patch.object(subtitles.time, 'sleep', return_value=None):
+            data, total = subtitles._fetch_chunk(target, 0, 1024 * 1024 - 1)
+        self.assertEqual(len(data), 1024 * 1024)
+        self.assertEqual(total, 1024 * 1024)
+        self.assertEqual(calls[0], (0, 1024 * 1024 - 1))
+        self.assertEqual(calls[1], (0, 512 * 1024 - 1))
+        self.assertEqual(calls[2], (512 * 1024, 1024 * 1024 - 1))
+
 
 if __name__ == '__main__':
     unittest.main()

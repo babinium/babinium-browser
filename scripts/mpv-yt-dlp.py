@@ -14,6 +14,7 @@ from html import unescape
 import secrets
 import threading
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
@@ -208,8 +209,9 @@ def fix_original_spanish_combined_formats(info, prefer_combined_360=False):
     return changed
 
 
-PROXY_CHUNK_BYTES = 2 * 1024 * 1024
-PROXY_PREFETCH_CHUNKS = 2
+PROXY_CHUNK_BYTES = 1 * 1024 * 1024
+PROXY_MIN_SPLIT_BYTES = 256 * 1024
+PROXY_PREFETCH_CHUNKS = 3
 PROXY_IDLE_SECONDS = 45
 SAFE_PROXY_HEADERS = ("User-Agent", "Accept", "Accept-Language", "Referer")
 
@@ -263,26 +265,55 @@ def apply_proxy_urls(info, base_url):
             item["url"] = f"{base_url}/{key}"
 
 
-def _fetch_chunk(target, start, end):
+def _fetch_exact(target, start, end):
     headers = dict(target["headers"])
     headers["Range"] = f"bytes={start}-{end}"
+    with urlopen(Request(target["url"], headers=headers), timeout=15) as resp:
+        data = resp.read()
+        total = target["size"]
+        cr = resp.headers.get("Content-Range", "")
+        if "/" in cr:
+            tail = cr.rsplit("/", 1)[-1].strip()
+            if tail.isdigit():
+                total = int(tail)
+        elif total is None and resp.status == 200:
+            total = start + len(data)
+        return data, total
+
+
+def _fetch_chunk(target, start, end, _depth=0):
     last_err = None
-    for _ in range(2):
+    for attempt in range(2):
         try:
-            with urlopen(Request(target["url"], headers=headers), timeout=15) as resp:
-                data = resp.read()
-                total = target["size"]
-                cr = resp.headers.get("Content-Range", "")
-                if "/" in cr:
-                    tail = cr.rsplit("/", 1)[-1].strip()
-                    if tail.isdigit():
-                        total = int(tail)
-                elif total is None and resp.status == 200:
-                    total = start + len(data)
-                return data, total
+            return _fetch_exact(target, start, end)
+        except HTTPError as exc:
+            last_err = exc
+            # YouTube intermittently rejects larger initial ranges with 403
+            # while accepting smaller ranges on the exact same URL.
+            if exc.code == 403 and (end - start + 1) > PROXY_MIN_SPLIT_BYTES and _depth < 3:
+                mid = (start + end) // 2
+                time.sleep(0.05)
+                left, total_l = _fetch_chunk(target, start, mid, _depth + 1)
+                right, total_r = _fetch_chunk(target, mid + 1, end, _depth + 1)
+                return left + right, total_r or total_l
+            if exc.code not in (403, 429, 500, 502, 503, 504):
+                raise
+            time.sleep(0.15 * (attempt + 1))
         except (OSError, HTTPException) as exc:
             last_err = exc
+            time.sleep(0.15 * (attempt + 1))
     raise last_err
+
+
+def _targets_reachable(targets):
+    for target in targets.values():
+        try:
+            _, total = _fetch_exact(target, 0, 1023)
+            if total and target["size"] is None:
+                target["size"] = total
+        except (OSError, HTTPException):
+            return False
+    return True
 
 
 def _serve_proxy_main():
@@ -495,22 +526,39 @@ def main():
         os.execvp(args[0], args)
     want_subs = "--write-auto-subs" in args
     prefer_360 = any(arg.startswith("best[height=360][language^=es]/") for arg in args)
-    result = subprocess.run(args, stdout=subprocess.PIPE, check=False)
-    if result.returncode:
-        sys.stdout.buffer.write(result.stdout)
-        return result.returncode
+    result = None
+    info = None
+    targets = {}
+    changed = False
+    for attempt in range(2):
+        result = subprocess.run(args, stdout=subprocess.PIPE, check=False)
+        if result.returncode:
+            if attempt == 0:
+                time.sleep(0.3)
+                continue
+            sys.stdout.buffer.write(result.stdout)
+            return result.returncode
+        try:
+            info = json.loads(result.stdout)
+            if not isinstance(info, dict):
+                raise ValueError("expected a video object")
+            changed = fix_original_spanish_combined_formats(info, prefer_combined_360=prefer_360)
+            targets = collect_proxy_targets(info)
+            if targets and not _targets_reachable(targets) and attempt == 0:
+                time.sleep(0.3)
+                continue
+            break
+        except (UnicodeDecodeError, ValueError, TypeError):
+            # Preserve yt-dlp's output if its response changes unexpectedly.
+            sys.stdout.buffer.write(result.stdout)
+            return 0
     try:
-        info = json.loads(result.stdout)
-        if not isinstance(info, dict):
-            raise ValueError("expected a video object")
-        changed = fix_original_spanish_combined_formats(info, prefer_combined_360=prefer_360)
         if want_subs:
             info["requested_subtitles"] = select_subtitle(info)
             # The MPV hook needs only the selected track, not the full track catalog.
             info.pop("subtitles", None)
             info.pop("automatic_captions", None)
             changed = True
-        targets = collect_proxy_targets(info)
         if targets:
             base_url = start_range_proxy(targets)
             if base_url:
