@@ -13,7 +13,7 @@
 #include <string.h>
 
 typedef struct { char *path,*url; guint resolution; gboolean subtitles; } Attempt;
-static char *socket_path,*lock_path,*pending,*subtitle_helper;
+static char *socket_path,*lock_path,*log_path,*pending,*subtitle_helper;
 static guint pending_resolution=360;
 static gboolean pending_subtitles;
 static GSubprocess *player;
@@ -44,7 +44,7 @@ static gboolean prepare_ipc(void){
        st.st_uid!=geteuid()||(st.st_mode&077)!=0){g_free(dir);return FALSE;}
     char *sock=g_build_filename(dir,"mpv.sock",NULL);
     if(strlen(sock)>=sizeof(((struct sockaddr_un*)0)->sun_path)-1){g_free(sock);g_free(dir);return FALSE;}
-    socket_path=sock;lock_path=g_build_filename(dir,"mpv.lock",NULL);g_free(dir);return TRUE;
+    socket_path=sock;lock_path=g_build_filename(dir,"mpv.lock",NULL);log_path=g_build_filename(dir,"mpv-last.log",NULL);g_free(dir);return TRUE;
 }
 
 /* Return 1 with the startup lock, 0 if another launcher is starting MPV, and
@@ -143,11 +143,12 @@ static void player_finished(GObject *object,GAsyncResult *result,gpointer unused
 static gboolean start_player(void){
     if(!pending)return FALSE;
     char *ipc=g_strconcat("--input-ipc-server=",socket_path,NULL);
+    char *log_arg=g_strconcat("--log-file=",log_path,NULL);
     char *format=bb_mpv_ytdl_format(pending_resolution),*format_arg=g_strconcat("--ytdl-format=",format,NULL);
     char *raw_opts=bb_mpv_ytdl_raw_options(pending_resolution,pending_subtitles),*raw_arg=g_strconcat("--ytdl-raw-options=",raw_opts,NULL);
     const char *extractor=subtitle_helper;
     char *script_opts=g_strdup_printf("--script-opts=ytdl_hook-ytdl_path=%%%zu%%%s",strlen(extractor),extractor);
-    const char *argv[]={"mpv","--force-window=immediate","--no-terminal",ipc,format_arg,
+    const char *argv[]={"mpv","--force-window=immediate","--no-terminal",ipc,log_arg,"--msg-level=all=warn",format_arg,
                         BB_MPV_AUDIO_LANGUAGE,BB_MPV_HWDEC,BB_MPV_SCALE,BB_MPV_SCALE_ANTIRING,
                         BB_MPV_CSCALE,BB_MPV_DEBAND,BB_MPV_DEBAND_ITERATIONS,BB_MPV_DEBAND_GRAIN,
                         pending_subtitles?BB_MPV_SUBTITLES:BB_MPV_NO_SUBTITLES,
@@ -155,7 +156,7 @@ static gboolean start_player(void){
                         raw_arg,script_opts,"--",pending,NULL};
     GSubprocessLauncher *launcher=g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE|G_SUBPROCESS_FLAGS_STDERR_SILENCE);
     g_subprocess_launcher_set_child_setup(launcher,player_child_setup,NULL,NULL);
-    GError *error=NULL;player=g_subprocess_launcher_spawnv(launcher,argv,&error);g_object_unref(launcher);g_free(ipc);g_free(format_arg);g_free(format);g_free(raw_arg);g_free(raw_opts);g_free(script_opts);
+    GError *error=NULL;player=g_subprocess_launcher_spawnv(launcher,argv,&error);g_object_unref(launcher);g_free(ipc);g_free(log_arg);g_free(format_arg);g_free(format);g_free(raw_arg);g_free(raw_opts);g_free(script_opts);
     if(!player){
         char *message=g_strdup_printf("No se pudo iniciar MPV; verificá que esté instalado: %s",error?error->message:"error desconocido");
         g_clear_error(&error);g_clear_pointer(&pending,g_free);unlock_start();show_error(message);g_free(message);return FALSE;

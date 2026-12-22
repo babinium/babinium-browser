@@ -216,6 +216,35 @@ PROXY_IDLE_SECONDS = 45
 SAFE_PROXY_HEADERS = ("User-Agent", "Accept", "Accept-Language", "Referer")
 
 
+def _diag_path():
+    rt = os.environ.get("XDG_RUNTIME_DIR") or ""
+    if not rt:
+        return None
+    directory = os.path.join(rt, "babinium-browser")
+    try:
+        st = os.lstat(directory)
+    except OSError:
+        return None
+    if st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+        return None
+    return os.path.join(directory, "proxy-last.log")
+
+
+def _diag(message, reset=False):
+    path = _diag_path()
+    if not path:
+        return
+    try:
+        mode = "w" if reset else "a"
+        if not reset and os.path.getsize(path) > 32 * 1024:
+            mode = "w"
+        stamp = time.strftime("%H:%M:%S")
+        with open(path, mode, encoding="utf-8") as fh:
+            fh.write(f"[{stamp}] {message}\n")
+    except OSError:
+        pass
+
+
 def _proxyable_stream(entry, is_live):
     if is_live or not isinstance(entry, dict):
         return False
@@ -288,6 +317,7 @@ def _fetch_chunk(target, start, end, _depth=0):
             return _fetch_exact(target, start, end)
         except HTTPError as exc:
             last_err = exc
+            _diag(f"HTTP_ERR {start}-{end} d={_depth}: {exc.code} {exc.reason}")
             # YouTube intermittently rejects larger initial ranges with 403
             # while accepting smaller ranges on the exact same URL.
             if exc.code == 403 and (end - start + 1) > PROXY_MIN_SPLIT_BYTES and _depth < 3:
@@ -301,17 +331,19 @@ def _fetch_chunk(target, start, end, _depth=0):
             time.sleep(0.15 * (attempt + 1))
         except (OSError, HTTPException) as exc:
             last_err = exc
+            _diag(f"NET_ERR {start}-{end} d={_depth}: {type(exc).__name__}: {exc}")
             time.sleep(0.15 * (attempt + 1))
     raise last_err
 
 
 def _targets_reachable(targets):
-    for target in targets.values():
+    for key, target in targets.items():
         try:
             _, total = _fetch_exact(target, 0, 1023)
             if total and target["size"] is None:
                 target["size"] = total
-        except (OSError, HTTPException):
+        except (OSError, HTTPException) as exc:
+            _diag(f"PROBE_FAIL {key}: {type(exc).__name__}: {exc}")
             return False
     return True
 
@@ -526,16 +558,23 @@ def main():
         os.execvp(args[0], args)
     want_subs = "--write-auto-subs" in args
     prefer_360 = any(arg.startswith("best[height=360][language^=es]/") for arg in args)
+    target_url = next((a for a in reversed(args) if a.startswith("http")), "")
+    _diag(f"START url={target_url} subs={want_subs} p360={prefer_360}", reset=True)
     result = None
     info = None
     targets = {}
     changed = False
     for attempt in range(2):
-        result = subprocess.run(args, stdout=subprocess.PIPE, check=False)
+        result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if result.stderr:
+            err_txt = result.stderr.decode("utf-8", errors="replace").strip().replace("\n", " | ")[:300]
+            _diag(f"YTDLP_STDERR attempt={attempt} rc={result.returncode}: {err_txt}")
         if result.returncode:
+            _diag(f"YTDLP_FAIL attempt={attempt} rc={result.returncode}")
             if attempt == 0:
                 time.sleep(0.3)
                 continue
+            sys.stderr.buffer.write(result.stderr)
             sys.stdout.buffer.write(result.stdout)
             return result.returncode
         try:
@@ -544,6 +583,7 @@ def main():
                 raise ValueError("expected a video object")
             changed = fix_original_spanish_combined_formats(info, prefer_combined_360=prefer_360)
             targets = collect_proxy_targets(info)
+            _diag(f"YTDLP_OK attempt={attempt} fmt={info.get('format_id')} targets={list(targets.keys())}")
             if targets and not _targets_reachable(targets) and attempt == 0:
                 time.sleep(0.3)
                 continue
